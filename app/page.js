@@ -2155,7 +2155,7 @@ export default function Home() {
           return chunks.join(' ');
         }
     
-        async function fetchNightscoutReadings(rawUrl, secret) {
+        function normalizeNightscoutBase(rawUrl) {
           let base = String(rawUrl || '').trim();
           if (!base) {
             throw new Error('Podaj adres URL swojego Nightscout.');
@@ -2163,99 +2163,28 @@ export default function Home() {
           if (!/^https?:\/\//i.test(base)) {
             base = 'https://' + base;
           }
-    
-          // Usuwa ścieżki typu /admin, /api/v1, /reports itp., zostawiając główny adres serwera Nightscout
+
           let parsedUrl;
           try {
             parsedUrl = new URL(base);
           } catch (_) {
             throw new Error('Niepoprawny format adresu URL Nightscout.');
           }
-    
-          let cleanPath = parsedUrl.pathname
+
+          const cleanPath = parsedUrl.pathname
             .replace(/\/admin(\/.*)?$/i, '')
             .replace(/\/api\/v[0-9]+(\/.*)?$/i, '')
             .replace(/\/+$/, '');
-    
-          base = `${parsedUrl.origin}${cleanPath}`.replace(/\/+$/, '');
-    
-          const trimmedSecret = secret ? secret.trim() : '';
-          const queryVariants = [];
-          const baseParams = new URLSearchParams({ count: '5000' });
-          if (trimmedSecret) {
-            baseParams.set('token', trimmedSecret);
-          }
-          queryVariants.push(baseParams.toString());
-          if (trimmedSecret) {
-            queryVariants.push('count=5000');
-          }
-    
-          const headers = { 'Accept': 'application/json' };
-          if (trimmedSecret) {
-            headers['api-secret'] = trimmedSecret;
-          }
-    
-          const endpoints = [];
-          for (const qs of queryVariants) {
-            endpoints.push(`${base}/api/v1/entries/sgv.json?${qs}`);
-            endpoints.push(`${base}/api/v1/entries.json?${qs}`);
-          }
-    
-          let data = null;
-          let lastStatus = null;
-          let networkOrCorsError = false;
-    
-          for (const ep of endpoints) {
-            try {
-              const resp = await fetch(ep, {
-                method: 'GET',
-                headers,
-                mode: 'cors'
-              });
-              lastStatus = resp.status;
-              if (!resp.ok) {
-                if (resp.status === 404 && ep.includes('/admin/')) {
-                  throw new Error('Cannot GET /admin/api/v1/entries.json — podaj główny adres URL Nightscout bez /admin.');
-                }
-                continue;
-              }
-              const json = await resp.json();
-              if (json) {
-                data = json;
-                break;
-              }
-            } catch (err) {
-              if (err && String(err.message || '').includes('/admin/')) {
-                throw err;
-              }
-              networkOrCorsError = true;
-            }
-          }
-    
-          if (!data) {
-            if (lastStatus === 401 || lastStatus === 403) {
-              throw new Error(`Serwer Nightscout odrzucił dostęp (HTTP ${lastStatus}). Podaj poprawny token lub API Secret albo włącz odczyt publiczny.`);
-            }
-            if (lastStatus === 404) {
-              throw new Error(`Nie znaleziono endpointu /api/v1/entries pod adresem ${base} (HTTP 404). Sprawdź, czy to poprawny adres głównego Nightscout.`);
-            }
-            if (networkOrCorsError) {
-              throw new Error(
-                `CORS/Nightscout: przeglądarka blokuje połączenie z ${base}. Włącz CORS w Nightscout i dodaj dozwoloną domenę (np. https://wrapped-20q.pages.dev) lub wyeksportuj CSV/PDF i wgraj w zakładce „WGRAJ CSV SENSORA”.`
-              );
-            }
-            throw new Error(
-              lastStatus
-                ? `Nie udało się pobrać odczytów z Nightscout (status HTTP ${lastStatus}).`
-                : 'Nie udało się pobrać danych z Nightscout.'
-            );
-          }
-    
-          const arr = Array.isArray(data) ? data : (Array.isArray(data.entries) ? data.entries : []);
+
+          return `${parsedUrl.origin}${cleanPath}`.replace(/\/+$/, '');
+        }
+
+        function parseNightscoutPayload(data) {
+          const arr = Array.isArray(data) ? data : (Array.isArray(data?.entries) ? data.entries : []);
           if (!arr.length) {
             throw new Error('Nightscout zwrócił pustą listę odczytów.');
           }
-    
+
           const readings = arr
             .map(entry => {
               let val = Number(entry.sgv ?? entry.glucose ?? entry.value ?? entry.mbg);
@@ -2263,7 +2192,7 @@ export default function Home() {
                 if (typeof entry.mgdl === 'number') val = entry.mgdl;
               }
               if (!Number.isFinite(val) || val <= 0) return null;
-    
+
               let ts = null;
               if (entry.dateString) {
                 const dObj = new Date(entry.dateString);
@@ -2275,7 +2204,7 @@ export default function Home() {
                 const dObj = new Date(entry.created_at);
                 if (!isNaN(dObj.getTime())) ts = dObj;
               }
-    
+
               return {
                 mgdl: val,
                 ts,
@@ -2283,12 +2212,105 @@ export default function Home() {
               };
             })
             .filter(Boolean);
-    
+
           if (!readings.length) {
             throw new Error('W odpowiedzi Nightscout nie znaleziono odczytów SGV/glikemii.');
           }
-    
+
           return readings;
+        }
+
+        async function fetchNightscoutViaProxy(base, secret) {
+          const resp = await fetch('/api/nightscout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({ url: base, secret: secret || '', count: 5000 })
+          });
+          const payload = await resp.json().catch(() => null);
+          if (!resp.ok || !payload?.ok) {
+            throw new Error(
+              (payload && payload.error) ||
+              `Proxy Nightscout nie zadziałało (HTTP ${resp.status}).`
+            );
+          }
+          return parseNightscoutPayload(payload.data);
+        }
+
+        async function fetchNightscoutReadings(rawUrl, secret) {
+          const base = normalizeNightscoutBase(rawUrl);
+          const trimmedSecret = secret ? secret.trim() : '';
+
+          // Ważne: nie wysyłamy nagłówka api-secret z przeglądarki.
+          // Nightscout CORS zwykle nie whitelistsuje tego nagłówka, więc preflight pada.
+          const queryVariants = [];
+          const withToken = new URLSearchParams({ count: '5000' });
+          if (trimmedSecret) withToken.set('token', trimmedSecret);
+          queryVariants.push(withToken.toString());
+          if (trimmedSecret) queryVariants.push('count=5000');
+
+          const headerVariants = [{ Accept: 'application/json' }];
+          if (trimmedSecret) {
+            headerVariants.push({ Accept: 'application/json', Authorization: trimmedSecret });
+          }
+
+          const endpoints = [];
+          for (const qs of queryVariants) {
+            endpoints.push(`${base}/api/v1/entries/sgv.json?${qs}`);
+            endpoints.push(`${base}/api/v1/entries.json?${qs}`);
+          }
+
+          let data = null;
+          let lastStatus = null;
+          let networkOrCorsError = false;
+
+          for (const ep of endpoints) {
+            for (const headers of headerVariants) {
+              try {
+                const resp = await fetch(ep, {
+                  method: 'GET',
+                  headers,
+                  mode: 'cors'
+                });
+                lastStatus = resp.status;
+                if (!resp.ok) continue;
+                const json = await resp.json();
+                if (json) {
+                  data = json;
+                  break;
+                }
+              } catch (_) {
+                networkOrCorsError = true;
+              }
+            }
+            if (data) break;
+          }
+
+          if (data) {
+            return parseNightscoutPayload(data);
+          }
+
+          // Fallback: same-origin proxy (Cloudflare Pages Function) omija CORS
+          try {
+            return await fetchNightscoutViaProxy(base, trimmedSecret);
+          } catch (proxyErr) {
+            if (lastStatus === 401 || lastStatus === 403) {
+              throw new Error(`Serwer Nightscout odrzucił dostęp (HTTP ${lastStatus}). Podaj poprawny token lub API Secret albo włącz odczyt publiczny.`);
+            }
+            if (lastStatus === 404) {
+              throw new Error(`Nie znaleziono endpointu /api/v1/entries pod adresem ${base} (HTTP 404). Sprawdź, czy to poprawny adres głównego Nightscout.`);
+            }
+            if (networkOrCorsError) {
+              throw new Error(
+                `CORS/Nightscout: bezpośrednie połączenie z ${base} jest zablokowane. Odśwież stronę na https://wrapped-20q.pages.dev (proxy) albo wyeksportuj CSV/PDF i wgraj w zakładce „WGRAJ CSV SENSORA”. ${(proxyErr && proxyErr.message) ? `(${proxyErr.message})` : ''}`
+              );
+            }
+            throw new Error(
+              (proxyErr && proxyErr.message) ||
+              (lastStatus
+                ? `Nie udało się pobrać odczytów z Nightscout (status HTTP ${lastStatus}).`
+                : 'Nie udało się pobrać danych z Nightscout.')
+            );
+          }
         }
     
         function hideEntryGate() {
